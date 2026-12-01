@@ -20,6 +20,7 @@ from .core import (
 from .fanout import FanoutCache
 from .integrity import IntegrityError
 from .persistent import Deque, Index
+from .quota import QuotaExceeded
 from .recipes import (
     Averager,
     BoundedSemaphore,
@@ -45,6 +46,7 @@ __all__ = [
     'IntegrityError',
     'JSONDisk',
     'Lock',
+    'QuotaExceeded',
     'RLock',
     'Timeout',
     'UNKNOWN',

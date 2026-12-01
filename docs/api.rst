@@ -139,3 +139,12 @@ IntegrityError
    Raised in :ref:`integrity mode <tutorial-integrity>` when a stored item is
    missing authentication, fails verification, refers to a missing value file,
    or refers to a file outside the cache directory.
+
+QuotaExceeded
+-------------
+
+.. autoexception:: diskcache.QuotaExceeded
+
+   Raised when a write would exceed the directory-wide
+   :ref:`payload quota <tutorial-payload-quota>` configured with
+   ``max_payload_bytes``.

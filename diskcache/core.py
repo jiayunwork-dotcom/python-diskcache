@@ -31,6 +31,12 @@ from .integrity import (
     digest_file,
     safe_value_path,
 )
+from .quota import (
+    PAYLOAD_SUM_SQL,
+    QuotaExceeded,
+    QuotaManager,
+    validate_limit,
+)
 
 
 def full_name(func):
@@ -441,7 +447,10 @@ class Cache:
         timeout=60,
         disk=Disk,
         integrity=None,
+        max_payload_bytes=None,
         _shard=None,
+        _quota=None,
+        _shard_index=0,
         **settings,
     ):
         """Initialize cache instance.
@@ -451,6 +460,9 @@ class Cache:
         :param disk: Disk type or subclass for serialization
         :param integrity: ``(scope, secret)`` pair enabling integrity mode
             (default None, disabled)
+        :param max_payload_bytes: positive integer hard cap on the total
+            committed value bytes in the directory (default None,
+            disabled); requires integrity mode
         :param settings: any of DEFAULT_SETTINGS
 
         """
@@ -458,6 +470,13 @@ class Cache:
             assert issubclass(disk, Disk)
         except (TypeError, AssertionError):
             raise ValueError('disk must subclass diskcache.Disk') from None
+
+        if max_payload_bytes is not None:
+            validate_limit(max_payload_bytes)
+            if integrity is None:
+                raise ValueError(
+                    'max_payload_bytes requires an integrity configuration'
+                )
 
         config = build_config(integrity, _shard)
 
@@ -477,6 +496,8 @@ class Cache:
         self._timeout = 0  # Manually handle retries during initialization.
         self._local = threading.local()
         self._txn_id = None
+        self._quota = _quota
+        self._shard_index = _shard_index
 
         if not op.isdir(directory):
             try:
@@ -626,6 +647,75 @@ class Cache:
         self._timeout = timeout
         self._sql  # pylint: disable=pointless-statement
 
+        if _quota is not None:
+            # A shared manager built by the owning FanoutCache.
+            self._quota = _quota
+        elif max_payload_bytes is not None:
+            if QuotaManager.exists(directory):
+                self._open_quota(max_payload_bytes, config)
+            else:
+                self._enable_quota(max_payload_bytes, config)
+        elif QuotaManager.exists(directory):
+            # An enabled directory must be re-opened through the same entry
+            # point with its original configuration.
+            self.close()
+            raise ValueError(
+                'cache directory has a payload quota; re-open with'
+                ' max_payload_bytes and the same integrity configuration'
+            )
+
+    def _open_quota(self, max_payload_bytes, config):
+        """Validate the request against the persisted quota configuration."""
+        manager = QuotaManager.open(self._directory)
+
+        if manager.kind != 'cache':
+            self.close()
+            raise ValueError(
+                'quota directory was created with FanoutCache; use'
+                ' FanoutCache to re-open it'
+            )
+        if manager.limit != max_payload_bytes:
+            self.close()
+            raise ValueError(
+                'quota was enabled with max_payload_bytes=%d but %d was'
+                ' requested' % (manager.limit, max_payload_bytes)
+            )
+        if config is None or manager.scope != config.scope:
+            self.close()
+            raise ValueError(
+                'quota was enabled with a different integrity scope'
+            )
+        manager.shards = [self]
+        self._quota = manager
+
+    def _enable_quota(self, max_payload_bytes, config):
+        """Bill existing entries and persist the directory-wide quota.
+
+        When the total already exceeds the limit no quota database is
+        created and the directory stays unenabled.
+
+        :raises QuotaExceeded: if existing entries already exceed the limit
+
+        """
+        ((usage,),) = self._sql(PAYLOAD_SUM_SQL).fetchall()
+
+        if usage > max_payload_bytes:
+            self.close()
+            raise QuotaExceeded(
+                'existing payload of %d bytes exceeds quota of %d bytes'
+                % (usage, max_payload_bytes)
+            )
+
+        scope = None if config is None else config.scope
+        manager = QuotaManager.enable(
+            self._directory,
+            max_payload_bytes,
+            scope=scope,
+            kind='cache',
+        )
+        manager.shards = [self]
+        self._quota = manager
+
     @property
     def directory(self):
         """Cache directory."""
@@ -748,21 +838,36 @@ class Cache:
         _disk_remove = self._disk.remove
         tid = threading.get_ident()
         txn_id = self._txn_id
+        quota = self._quota
+        nested = tid == txn_id
+        # Quota frame ownership is independent of the shard's own nesting:
+        # a fanout transaction opens a frame on every shard, and only the
+        # first frame on this thread owns the quota BEGIN/COMMIT/ROLLBACK.
+        quota_outer = quota is not None and quota.depth == 0
 
-        if tid == txn_id:
+        if nested:
             begin = False
         else:
             while True:
                 try:
+                    # The quota lock is always taken before the shard lock so
+                    # that nested fanout transactions, which lock every shard,
+                    # can never deadlock against a single-shard write.
+                    if quota_outer:
+                        quota.begin()
                     sql('BEGIN IMMEDIATE')
                     begin = True
                     self._txn_id = tid
                     break
                 except sqlite3.OperationalError:
                     if retry:
+                        if quota_outer and quota.depth > 0:
+                            quota.rollback()
                         continue
                     if filename is not None:
                         _disk_remove(filename)
+                    if quota_outer and quota.depth > 0:
+                        quota.rollback()
                     raise Timeout from None
 
         try:
@@ -772,12 +877,17 @@ class Cache:
                 assert self._txn_id == tid
                 self._txn_id = None
                 sql('ROLLBACK')
+            if quota_outer:
+                # Only the frame that began the quota transaction ends it.
+                quota.rollback()
             raise
         else:
             if begin:
                 assert self._txn_id == tid
                 self._txn_id = None
                 sql('COMMIT')
+            if quota_outer:
+                quota.commit()
             for name in filenames:
                 if name is not None:
                     _disk_remove(name)
@@ -800,6 +910,7 @@ class Cache:
         :param bool retry: retry if database timeout occurs (default False)
         :return: True if item was set
         :raises Timeout: if database timeout occurs
+        :raises QuotaExceeded: if the write would exceed max_payload_bytes
 
         """
         if self._integrity is None:
@@ -849,16 +960,37 @@ class Cache:
 
         with self._transact(retry, filename) as (sql, cleanup):
             rows = sql(
-                'SELECT rowid, filename FROM Cache'
+                'SELECT rowid, size, filename, value FROM Cache'
                 ' WHERE key = ? AND raw = ?',
                 (db_key, raw),
             ).fetchall()
 
             if rows:
-                ((rowid, old_filename),) = rows
+                old_row = rows[0]
+                rowid = old_row[0]
+                old_filename = old_row[2]
+                try:
+                    # Admission happens before the row changes and before
+                    # automatic eviction: the quota is never satisfied by
+                    # deleting other keys, and a rejected write leaves the
+                    # original entry and its file untouched.
+                    self._quota_enforce(columns, old_row)
+                except QuotaExceeded:
+                    # The exception path rolls back without running the
+                    # deferred file cleanup, so remove the new value file
+                    # explicitly.
+                    if filename is not None:
+                        self._disk.remove(filename)
+                    raise
                 cleanup(old_filename)
                 self._row_update(rowid, now, columns)
             else:
+                try:
+                    self._quota_enforce(columns, None)
+                except QuotaExceeded:
+                    if filename is not None:
+                        self._disk.remove(filename)
+                    raise
                 self._row_insert(db_key, raw, now, columns)
 
             self._cull(now, sql, cleanup)
@@ -875,6 +1007,54 @@ class Cache:
 
         """
         self.set(key, value, retry=True)
+
+    def _payload_size(self, size, filename, value):
+        """Return the value bytes billed for a serialized row.
+
+        File-backed values bill their file length; inline values bill the
+        byte length of the value stored in the database. Keys and metadata
+        are never counted.
+
+        """
+        if filename is not None:
+            return size
+        if value is None:
+            return 0
+        if isinstance(value, (bytes, memoryview, sqlite3.Binary)):
+            return len(bytes(value))
+        if type(value) is str:
+            return len(value.encode('utf-8'))
+        return len(str(value))
+
+    def _quota_shards(self):
+        """Return every shard sharing this cache's directory-wide quota."""
+        return self._quota.shards
+
+    def _quota_enforce(self, new_columns, old_row):
+        """Admit a pending write against the directory-wide quota.
+
+        Must run while holding the quota lock and before the row is mutated
+        or the automatic cull runs. A same-key replacement only bills the
+        difference between the new and the old value.
+
+        :raises QuotaExceeded: if the write would exceed the quota
+
+        """
+        quota = self._quota
+        if quota is None:
+            return
+
+        _, _, size, _, filename, value = new_columns
+        new_size = self._payload_size(size, filename, value)
+
+        if old_row is None:
+            old_size = 0
+        else:
+            old_size = self._payload_size(
+                old_row[1], old_row[2], old_row[3]
+            )
+
+        quota.enforce(self, self._shard_index, new_size - old_size)
 
     def _row_update(self, rowid, now, columns):
         sql = self._sql
@@ -1284,6 +1464,7 @@ class Cache:
         :return: True if item was added
         :raises Timeout: if database timeout occurs
         :raises IntegrityError: if a present value fails verification
+        :raises QuotaExceeded: if the write would exceed max_payload_bytes
 
         """
         if self._integrity is None:
@@ -1311,24 +1492,30 @@ class Cache:
         with self._transact(retry, filename) as (sql, cleanup):
             if self._integrity is None:
                 rows = sql(
-                    'SELECT rowid, filename, expire_time FROM Cache'
+                    'SELECT rowid, size, filename, expire_time, value'
+                    ' FROM Cache'
                     ' WHERE key = ? AND raw = ?',
                     (db_key, raw),
                 ).fetchall()
             else:
                 rows = sql(
-                    'SELECT rowid, filename, expire_time, mode, value, tag'
+                    'SELECT rowid, size, filename, expire_time,'
+                    ' mode, value, tag'
                     ' FROM Cache WHERE key = ? AND raw = ?',
                     (db_key, raw),
                 ).fetchall()
 
             if rows:
                 if self._integrity is None:
-                    ((rowid, old_filename, old_expire_time),) = rows
+                    (
+                        (rowid, old_size, old_filename, old_expire_time,
+                         old_value),
+                    ) = rows
                 else:
                     (
                         (
                             rowid,
+                            old_size,
                             old_filename,
                             old_expire_time,
                             old_mode,
@@ -1348,12 +1535,27 @@ class Cache:
                             old_tag,
                             now,
                         )
+                    # A live key keeps its entry and the new value file is
+                    # discarded; no quota changes hands.
                     cleanup(filename)
                     return False
 
+                old_row = (rowid, old_size, old_filename, old_value)
+                try:
+                    self._quota_enforce(columns, old_row)
+                except QuotaExceeded:
+                    if filename is not None:
+                        self._disk.remove(filename)
+                    raise
                 cleanup(old_filename)
                 self._row_update(rowid, now, columns)
             else:
+                try:
+                    self._quota_enforce(columns, None)
+                except QuotaExceeded:
+                    if filename is not None:
+                        self._disk.remove(filename)
+                    raise
                 self._row_insert(db_key, raw, now, columns)
 
             self._cull(now, sql, cleanup)
@@ -2546,6 +2748,10 @@ class Cache:
                     for full_path in error:
                         if DBNAME in full_path:
                             continue
+                        if op.basename(full_path) == 'quota.db':
+                            # The directory-wide quota database is managed
+                            # separately and is not a value file.
+                            continue
 
                         message = 'unknown file: %s' % full_path
                         warnings.warn(message, UnknownFileWarning)
@@ -2918,6 +3124,30 @@ class Cache:
         total_size = self._page_size * page_count + self.reset('size')
         return total_size
 
+    def usage_bytes(self):
+        """Return total committed value bytes in the cache directory.
+
+        Inline values and separate value files are counted with the same
+        rule: the byte length of the stored value. Keys and metadata are
+        not counted. Expired items keep consuming quota until they are
+        actually removed.
+
+        :return: value bytes currently billed against the quota
+        :raises ValueError: if the directory has no payload quota
+
+        """
+        if self._quota is None:
+            raise ValueError(
+                'cache directory does not have max_payload_bytes enabled'
+            )
+        ((usage,),) = self._sql(PAYLOAD_SUM_SQL).fetchall()
+        return usage
+
+    @property
+    def max_payload_bytes(self):
+        """Payload byte limit for the directory or ``None`` when disabled."""
+        return None if self._quota is None else self._quota.limit
+
     def close(self):
         """Close database connection."""
         con = getattr(self._local, 'con', None)
@@ -2931,6 +3161,9 @@ class Cache:
             delattr(self._local, 'con')
         except AttributeError:
             pass
+
+        if self._quota is not None:
+            self._quota.close()
 
     def __enter__(self):
         # Create connection in thread.

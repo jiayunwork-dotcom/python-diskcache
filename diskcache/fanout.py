@@ -12,6 +12,12 @@ import time
 from .core import DEFAULT_SETTINGS, ENOVAL, Cache, Disk, Timeout
 from .integrity import build_config
 from .persistent import Deque, Index
+from .quota import (
+    PAYLOAD_SUM_SQL,
+    QuotaExceeded,
+    QuotaManager,
+    validate_limit,
+)
 
 
 class FanoutCache:
@@ -24,6 +30,7 @@ class FanoutCache:
         timeout=0.010,
         disk=Disk,
         integrity=None,
+        max_payload_bytes=None,
         **settings,
     ):
         """Initialize cache instance.
@@ -34,9 +41,19 @@ class FanoutCache:
         :param disk: `Disk` instance for serialization
         :param integrity: ``(scope, secret)`` pair enabling integrity mode
             (default None, disabled)
+        :param max_payload_bytes: positive integer hard cap on the total
+            committed value bytes shared by all shards (default None,
+            disabled); requires integrity mode
         :param settings: any of `DEFAULT_SETTINGS`
 
         """
+        if max_payload_bytes is not None:
+            validate_limit(max_payload_bytes)
+            if integrity is None:
+                raise ValueError(
+                    'max_payload_bytes requires an integrity configuration'
+                )
+
         if integrity is not None:
             # Validate the configuration once up-front so a malformed value
             # fails the same way for every shard and before any directory is
@@ -54,6 +71,17 @@ class FanoutCache:
         default_size_limit = DEFAULT_SETTINGS['size_limit']
         size_limit = settings.pop('size_limit', default_size_limit) / shards
 
+        quota_enabled = QuotaManager.exists(directory)
+
+        if max_payload_bytes is None and quota_enabled:
+            # An enabled directory has to be re-opened through the same entry
+            # point with the same configuration.
+            raise ValueError(
+                'fanout directory has a payload quota; re-open with'
+                ' max_payload_bytes and the same integrity configuration'
+                ' and shard count'
+            )
+
         self._count = shards
         self._directory = directory
         self._disk = disk
@@ -70,10 +98,71 @@ class FanoutCache:
             )
             for num in range(shards)
         )
+
+        if max_payload_bytes is not None:
+            self._quota = self._enable_quota(
+                max_payload_bytes, integrity, shards, quota_enabled
+            )
+            self._quota.shards = self._shards
+            for num, shard in enumerate(self._shards):
+                shard._quota = self._quota
+                shard._shard_index = num
+        else:
+            self._quota = None
+
         self._hash = self._shards[0].disk.hash
         self._caches = {}
         self._deques = {}
         self._indexes = {}
+
+    def _enable_quota(self, max_payload_bytes, integrity, shards, existing):
+        """Open or create the directory-wide quota shared by the shards."""
+        scope = integrity[0]
+
+        if existing:
+            manager = QuotaManager.open(self._directory)
+
+            if manager.kind != 'fanout':
+                raise ValueError(
+                    'quota directory was created with Cache; use Cache to'
+                    ' re-open it'
+                )
+            if manager.shards != shards:
+                raise ValueError(
+                    'quota was enabled with %d shards but %d were requested'
+                    % (manager.shards, shards)
+                )
+            if manager.limit != max_payload_bytes:
+                raise ValueError(
+                    'quota was enabled with max_payload_bytes=%d but %d was'
+                    ' requested' % (manager.limit, max_payload_bytes)
+                )
+            if manager.scope != scope:
+                raise ValueError(
+                    'quota was enabled with a different integrity scope'
+                )
+            return manager
+
+        usage = sum(
+            shard._sql(PAYLOAD_SUM_SQL).fetchone()[0]
+            for shard in self._shards
+        )
+
+        if usage > max_payload_bytes:
+            for shard in self._shards:
+                shard.close()
+            raise QuotaExceeded(
+                'existing payload of %d bytes exceeds quota of %d bytes'
+                % (usage, max_payload_bytes)
+            )
+
+        return QuotaManager.enable(
+            self._directory,
+            max_payload_bytes,
+            scope=scope,
+            kind='fanout',
+            shards=shards,
+        )
 
     def __getattr__(self, name):
         safe_names = {'timeout', 'disk'}
@@ -90,6 +179,29 @@ class FanoutCache:
     def integrity(self):
         """Integrity configuration ``(scope, secret)`` or ``None``."""
         return self._integrity
+
+    @property
+    def max_payload_bytes(self):
+        """Payload byte limit shared by all shards or ``None``."""
+        return None if self._quota is None else self._quota.limit
+
+    def usage_bytes(self):
+        """Return total committed value bytes across every shard.
+
+        Inline values and separate value files are counted with the same
+        rule: the byte length of the stored value. Keys and metadata are
+        not counted. Expired items keep consuming quota until they are
+        actually removed.
+
+        :return: value bytes currently billed against the quota
+        :raises ValueError: if the directory has no payload quota
+
+        """
+        if self._quota is None:
+            raise ValueError(
+                'fanout directory does not have max_payload_bytes enabled'
+            )
+        return sum(shard.usage_bytes() for shard in self._shards)
 
     def _require_key(self, key):
         """Validate the key type when integrity mode is enabled."""
@@ -149,6 +261,7 @@ class FanoutCache:
         :param str tag: text to associate with key (default None)
         :param bool retry: retry if database timeout occurs (default False)
         :return: True if item was set
+        :raises QuotaExceeded: if the write would exceed max_payload_bytes
 
         """
         self._require_key(key)
@@ -217,6 +330,7 @@ class FanoutCache:
         :param bool retry: retry if database timeout occurs (default False)
         :return: True if item was added
         :raises IntegrityError: if a present value fails verification
+        :raises QuotaExceeded: if the write would exceed max_payload_bytes
 
         """
         self._require_key(key)
@@ -565,6 +679,8 @@ class FanoutCache:
         """Close database connection."""
         for shard in self._shards:
             shard.close()
+        if self._quota is not None:
+            self._quota.close()
         self._caches.clear()
         self._deques.clear()
         self._indexes.clear()

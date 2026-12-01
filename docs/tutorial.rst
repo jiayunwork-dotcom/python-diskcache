@@ -470,6 +470,77 @@ is rejected. The queue methods :meth:`push <diskcache.Cache.push>`, :meth:`pull
 :class:`diskcache.FanoutCache` factories for named caches. An integrity mode
 cache also cannot be pickled because its secret is never serialized.
 
+.. _tutorial-payload-quota:
+
+Payload Quota
+-------------
+
+A cache directory can be given a hard cap on the total number of *value
+bytes* it stores by passing ``max_payload_bytes`` to :class:`diskcache.Cache`
+or :class:`diskcache.FanoutCache`. The limit is a positive integer measured
+in bytes; booleans are rejected even though they are integers. Unlike
+``size_limit``, which is divided between shards and only repaired after a
+write by eviction, the payload quota is shared by every shard and every
+process using the directory, and writes are checked *before* they are
+admitted:
+
+    >>> from diskcache import Cache, QuotaExceeded
+    >>> secret = b'0' * 32
+    >>> cache = Cache(
+    ...     integrity=(b'user-session', secret),
+    ...     max_payload_bytes=100,
+    ... )
+    >>> cache.set(b'greeting', b'hello')
+    True
+    >>> cache.usage_bytes()
+    5
+    >>> try:
+    ...     cache.set(b'long', b'x' * 100)
+    ... except QuotaExceeded:
+    ...     print('quota exceeded')
+    quota exceeded
+    >>> cache.close()
+    >>> import shutil
+    >>> try:
+    ...     shutil.rmtree(cache.directory)
+    ... except OSError:  # Windows wonkiness
+    ...     pass
+
+Because the quota protects committed value bytes rather than estimating disk
+usage, it requires integrity mode. Inline values and values stored in
+separate files are measured with the same rule — the byte length of the
+stored value — while keys and metadata are never counted. Items that have
+expired keep consuming quota until they are actually removed by
+:meth:`expire <diskcache.Cache.expire>`, :meth:`cull <diskcache.Cache.cull>`,
+:meth:`delete <diskcache.Cache.delete>`, or :meth:`clear
+<diskcache.Cache.clear>`. :meth:`touch <diskcache.Cache.touch>` only changes
+the expiration time and never changes the usage.
+
+A rejected write is all-or-nothing. The original entry and its value file
+are retained, no new value file is left behind, and other keys are never
+evicted to make room. Replacing an existing key only bills the difference
+between the new and old values, and :meth:`add <diskcache.Cache.add>` still
+returns ``False`` without touching the quota when the key is present and not
+expired. Values supplied as binary streams with ``read=True`` are measured
+just like any other value.
+
+When a :class:`diskcache.FanoutCache` is used, the remaining quota is shared
+between all shards, so a single shard is allowed to consume the whole limit.
+Writes performed inside one :meth:`transact <diskcache.FanoutCache.transact>`
+block, including writes to different shards, are admitted together: the
+quota accounts for every pending change in the transaction, and a rollback
+leaves no usage behind.
+
+Enabling the quota on a directory that already contains data first closes
+the previous instance and bills every existing entry. If the entries already
+exceed the requested limit, :class:`diskcache.QuotaExceeded` is raised, no
+quota database is created, and the directory stays unenabled. An enabled
+directory must be re-opened through the same entry point with the same
+limit (and, for a fanout cache, the same number of shards) and integrity
+configuration; mismatches raise :class:`ValueError`. A directory without a
+quota behaves exactly as before, and calling :meth:`usage_bytes
+<diskcache.Cache.usage_bytes>` on it raises :class:`ValueError`.
+
 .. _tutorial-fanoutcache:
 
 FanoutCache

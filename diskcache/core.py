@@ -5,6 +5,7 @@ import codecs
 import contextlib as cl
 import errno
 import functools as ft
+import hmac
 import io
 import json
 import os
@@ -18,6 +19,18 @@ import threading
 import time
 import warnings
 import zlib
+
+from .integrity import (
+    CHUNK_SIZE,
+    IntegrityError,
+    IntegrityReader,
+    MissingValueFile,
+    build_config,
+    compute_tag,
+    digest_bytes,
+    digest_file,
+    safe_value_path,
+)
 
 
 def full_name(func):
@@ -44,6 +57,11 @@ MODE_RAW = 1
 MODE_BINARY = 2
 MODE_TEXT = 3
 MODE_PICKLE = 4
+# Integrity mode does not reuse MODE_RAW or MODE_BINARY: an authenticated
+# item must never be mistaken for an unauthenticated one, or vice versa.  All
+# values, including small ones stored inline in SQLite, use this mode so the
+# verifier never deserializes untrusted data.
+MODE_INTEGRITY = 5
 
 DEFAULT_SETTINGS = {
     'statistics': 0,  # False
@@ -417,12 +435,22 @@ def args_to_key(base, args, kwargs, typed, ignore):
 class Cache:
     """Disk and file backed cache."""
 
-    def __init__(self, directory=None, timeout=60, disk=Disk, **settings):
+    def __init__(
+        self,
+        directory=None,
+        timeout=60,
+        disk=Disk,
+        integrity=None,
+        _shard=None,
+        **settings,
+    ):
         """Initialize cache instance.
 
         :param str directory: cache directory
         :param float timeout: SQLite connection timeout
         :param disk: Disk type or subclass for serialization
+        :param integrity: ``(scope, secret)`` pair enabling integrity mode
+            (default None, disabled)
         :param settings: any of DEFAULT_SETTINGS
 
         """
@@ -430,6 +458,14 @@ class Cache:
             assert issubclass(disk, Disk)
         except (TypeError, AssertionError):
             raise ValueError('disk must subclass diskcache.Disk') from None
+
+        config = build_config(integrity, _shard)
+
+        if config is not None:
+            if disk is not Disk:
+                raise ValueError('disk cannot be customized in integrity mode')
+
+        self._integrity = config
 
         if directory is None:
             directory = tempfile.mkdtemp(prefix='diskcache-')
@@ -766,11 +802,29 @@ class Cache:
         :raises Timeout: if database timeout occurs
 
         """
-        now = time.time()
-        db_key, raw = self._disk.put(key)
-        expire_time = None if expire is None else now + expire
-        size, mode, filename, db_value = self._disk.store(value, read, key=key)
-        columns = (expire_time, tag, size, mode, filename, db_value)
+        if self._integrity is None:
+            now = time.time()
+            db_key, raw = self._disk.put(key)
+            expire_time = None if expire is None else now + expire
+            size, mode, filename, db_value = self._disk.store(
+                value, read, key=key
+            )
+            columns = (expire_time, tag, size, mode, filename, db_value)
+        else:
+            self._require_integrity(key, None if read else value)
+            now = time.time()
+            db_key, raw = self._disk.put(key)
+            expire_time = None if expire is None else now + expire
+            (
+                size,
+                mode,
+                filename,
+                db_value,
+                auth_tag,
+            ) = self._integrity_store(key, value, read, now, expire_time)
+            # The `tag` argument is accepted for API compatibility but is
+            # replaced by the authentication tag in integrity mode.
+            columns = (expire_time, auth_tag, size, mode, filename, db_value)
 
         # The order of SELECT, UPDATE, and INSERT is important below.
         #
@@ -874,6 +928,203 @@ class Cache:
             ),
         )
 
+    # Integrity mode helpers.
+
+    @property
+    def integrity(self):
+        """Integrity configuration ``(scope, secret)`` or ``None``."""
+        return None if self._integrity is None else self._integrity.params
+
+    def _require_integrity(self, key, value=None):
+        """Validate types when integrity mode is enabled.
+
+        Keys must be :class:`bytes` whenever integrity mode is enabled.
+        Values must also be :class:`bytes` unless they are read from a
+        file-like object.
+
+        Raises :exc:`TypeError` when a type is not accepted.
+
+        """
+        if self._integrity is None:
+            return
+        if type(key) is not bytes:
+            raise TypeError(
+                'integrity mode requires bytes keys, got %s'
+                % type(key).__name__
+            )
+        if value is not None and type(value) is not bytes:
+            raise TypeError(
+                'integrity mode requires bytes values, got %s'
+                % type(value).__name__
+            )
+
+    def _integrity_unsupported(self, name):
+        """Return :exc:`NotImplementedError` for an unverified entry point."""
+        return NotImplementedError(
+            '%s is not supported in integrity mode' % name
+        )
+
+    def _integrity_store(self, key, value, read, now, expire_time):
+        """Serialize `value` for integrity mode.
+
+        Values smaller than ``disk_min_file_size`` are stored inline in
+        SQLite.  Larger values and file-like values are written to a separate
+        file.  The returned columns include the authentication tag which
+        binds the scope, key, absolute expiration time, mode, size, and the
+        SHA-256 digest of the value.
+
+        """
+        min_file_size = self.disk_min_file_size
+
+        if not read and len(value) < min_file_size:
+            db_value = sqlite3.Binary(value)
+            size = 0
+            filename = None
+            value_digest = digest_bytes(value)
+        else:
+            if read:
+                filename, full_path = self._disk.filename(key, value)
+                size = self._disk._write(  # pylint: disable=protected-access
+                    full_path,
+                    iter(ft.partial(value.read, CHUNK_SIZE), b''),
+                    'xb',
+                )
+                with open(full_path, 'rb') as reader:
+                    value_digest, _ = digest_file(reader)
+            else:
+                filename, full_path = self._disk.filename(key, value)
+                self._disk._write(  # pylint: disable=protected-access
+                    full_path, io.BytesIO(value), 'xb'
+                )
+                size = len(value)
+                value_digest = digest_bytes(value)
+            db_value = None
+
+        tag = compute_tag(
+            self._integrity,
+            key,
+            expire_time,
+            MODE_INTEGRITY,
+            size,
+            value_digest,
+        )
+        return size, MODE_INTEGRITY, filename, db_value, tag
+
+    def _integrity_verify(
+        self,
+        key,
+        db_expire_time,
+        mode,
+        filename,
+        db_value,
+        tag,
+        now,
+        collect=False,
+        keep_open=False,
+    ):
+        """Verify an item stored in integrity mode.
+
+        Returns a ``(data, full_path, value_digest, size, handle)`` tuple, or
+        ``None`` when the item is expired.  For an inline value `data` holds
+        the value bytes and `full_path` is ``None``.  For a file-backed value
+        `full_path` holds the path and `data` is the value bytes when
+        `collect` is ``True`` and ``None`` otherwise.  When `keep_open` is
+        ``True`` the verified file handle is returned so the caller can read
+        the exact version that was checked; otherwise `handle` is ``None``.
+        Raises :exc:`IntegrityError` when the record is missing its
+        authentication tag, the tag does not match, the value file is missing,
+        or the file reference resolves outside the cache directory.
+
+        """
+        # Verify the absolute deadline first.  Once an item is expired it is
+        # treated as a miss regardless of its stored contents.
+        if db_expire_time is not None and db_expire_time <= now:
+            return None
+
+        if mode != MODE_INTEGRITY or tag is None:
+            raise IntegrityError('missing authentication tag')
+
+        value_digest = None
+        size = None
+        handle = None
+
+        if filename is None:
+            if db_value is None:
+                raise IntegrityError('missing value')
+            try:
+                data = bytes(db_value)
+            except TypeError:
+                raise IntegrityError('invalid value') from None
+            value_digest = digest_bytes(data)
+            size = 0
+            full_path = None
+        else:
+            full_path = safe_value_path(self._directory, filename)
+            try:
+                if keep_open:
+                    handle = open(full_path, 'rb')
+                    try:
+                        result = digest_file(handle, collect=collect)
+                    except BaseException:
+                        handle.close()
+                        raise
+                else:
+                    with open(full_path, 'rb') as reader:
+                        result = digest_file(reader, collect=collect)
+            except FileNotFoundError:
+                raise MissingValueFile('value file missing') from None
+            value_digest, size = result[0], result[1]
+            data = result[2] if collect else None
+
+        expected = compute_tag(
+            self._integrity, key, db_expire_time, mode, size, value_digest
+        )
+
+        if not hmac.compare_digest(bytes(tag), expected):
+            if handle is not None:
+                handle.close()
+            raise IntegrityError('authentication failed')
+
+        return data, full_path, value_digest, size, handle
+
+    def _integrity_fetch(
+        self, key, db_expire_time, mode, filename, db_value, tag, read, now
+    ):
+        """Verify and return a value, optionally as a binary reader.
+
+        Returns ``None`` when the item is expired.
+
+        """
+        verified = self._integrity_verify(
+            key,
+            db_expire_time,
+            mode,
+            filename,
+            db_value,
+            tag,
+            now,
+            collect=read is False,
+            keep_open=read,
+        )
+
+        if verified is None:
+            return None
+
+        data, full_path, value_digest, size, handle = verified
+
+        if data is not None:
+            if read:
+                return io.BytesIO(data)
+            return data
+
+        # read is True here, so `handle` is the verified open file.
+        try:
+            handle.seek(0)
+            return IntegrityReader(handle, value_digest, size, name=full_path)
+        except OSError:
+            handle.close()
+            raise MissingValueFile('value file missing') from None
+
     def _cull(self, now, sql, cleanup, limit=None):
         cull_limit = self.cull_limit if limit is None else limit
 
@@ -930,36 +1181,84 @@ class Cache:
         Raises :exc:`Timeout` error when database timeout occurs and `retry` is
         `False` (default).
 
+        In integrity mode the stored value is verified before its expiration
+        time is changed.  The verification and the update happen in the same
+        transaction so the value and expiration time observed by `get` always
+        come from the same committed version.  The authentication tag is
+        recomputed for the new expiration time.
+
         :param key: key for item
         :param float expire: seconds until item expires
             (default None, no expiry)
         :param bool retry: retry if database timeout occurs (default False)
         :return: True if key was touched
         :raises Timeout: if database timeout occurs
+        :raises IntegrityError: if the stored value fails verification
 
         """
         now = time.time()
         db_key, raw = self._disk.put(key)
         expire_time = None if expire is None else now + expire
 
+        if self._integrity is None:
+            with self._transact(retry) as (sql, _):
+                rows = sql(
+                    'SELECT rowid, expire_time FROM Cache'
+                    ' WHERE key = ? AND raw = ?',
+                    (db_key, raw),
+                ).fetchall()
+
+                if rows:
+                    ((rowid, old_expire_time),) = rows
+
+                    if old_expire_time is None or old_expire_time > now:
+                        sql(
+                            'UPDATE Cache SET expire_time = ?'
+                            ' WHERE rowid = ?',
+                            (expire_time, rowid),
+                        )
+                        return True
+
+            return False
+
+        self._require_integrity(key)
+
         with self._transact(retry) as (sql, _):
             rows = sql(
-                'SELECT rowid, expire_time FROM Cache'
-                ' WHERE key = ? AND raw = ?',
+                'SELECT rowid, expire_time, mode, filename, value, tag'
+                ' FROM Cache WHERE key = ? AND raw = ?',
                 (db_key, raw),
             ).fetchall()
 
-            if rows:
-                ((rowid, old_expire_time),) = rows
+            if not rows:
+                return False
 
-                if old_expire_time is None or old_expire_time > now:
-                    sql(
-                        'UPDATE Cache SET expire_time = ? WHERE rowid = ?',
-                        (expire_time, rowid),
-                    )
-                    return True
+            ((rowid, old_expire_time, mode, filename, db_value, tag),) = rows
 
-        return False
+            verified = self._integrity_verify(
+                key, old_expire_time, mode, filename, db_value, tag, now
+            )
+
+            if verified is None:
+                return False
+
+            data, full_path, value_digest, size, handle = verified
+
+            new_tag = compute_tag(
+                self._integrity,
+                key,
+                expire_time,
+                MODE_INTEGRITY,
+                size,
+                value_digest,
+            )
+
+            sql(
+                'UPDATE Cache SET expire_time = ?, tag = ? WHERE rowid = ?',
+                (expire_time, new_tag, rowid),
+            )
+
+            return True
 
     def add(self, key, value, expire=None, read=False, tag=None, retry=False):
         """Add `key` and `value` item to cache.
@@ -984,25 +1283,71 @@ class Cache:
         :param bool retry: retry if database timeout occurs (default False)
         :return: True if item was added
         :raises Timeout: if database timeout occurs
+        :raises IntegrityError: if a present value fails verification
 
         """
-        now = time.time()
-        db_key, raw = self._disk.put(key)
-        expire_time = None if expire is None else now + expire
-        size, mode, filename, db_value = self._disk.store(value, read, key=key)
-        columns = (expire_time, tag, size, mode, filename, db_value)
+        if self._integrity is None:
+            now = time.time()
+            db_key, raw = self._disk.put(key)
+            expire_time = None if expire is None else now + expire
+            size, mode, filename, db_value = self._disk.store(
+                value, read, key=key
+            )
+            columns = (expire_time, tag, size, mode, filename, db_value)
+        else:
+            self._require_integrity(key, None if read else value)
+            now = time.time()
+            db_key, raw = self._disk.put(key)
+            expire_time = None if expire is None else now + expire
+            (
+                size,
+                mode,
+                filename,
+                db_value,
+                auth_tag,
+            ) = self._integrity_store(key, value, read, now, expire_time)
+            columns = (expire_time, auth_tag, size, mode, filename, db_value)
 
         with self._transact(retry, filename) as (sql, cleanup):
-            rows = sql(
-                'SELECT rowid, filename, expire_time FROM Cache'
-                ' WHERE key = ? AND raw = ?',
-                (db_key, raw),
-            ).fetchall()
+            if self._integrity is None:
+                rows = sql(
+                    'SELECT rowid, filename, expire_time FROM Cache'
+                    ' WHERE key = ? AND raw = ?',
+                    (db_key, raw),
+                ).fetchall()
+            else:
+                rows = sql(
+                    'SELECT rowid, filename, expire_time, mode, value, tag'
+                    ' FROM Cache WHERE key = ? AND raw = ?',
+                    (db_key, raw),
+                ).fetchall()
 
             if rows:
-                ((rowid, old_filename, old_expire_time),) = rows
+                if self._integrity is None:
+                    ((rowid, old_filename, old_expire_time),) = rows
+                else:
+                    (
+                        (
+                            rowid,
+                            old_filename,
+                            old_expire_time,
+                            old_mode,
+                            old_value,
+                            old_tag,
+                        ),
+                    ) = rows
 
                 if old_expire_time is None or old_expire_time > now:
+                    if self._integrity is not None:
+                        self._integrity_verify(
+                            key,
+                            old_expire_time,
+                            old_mode,
+                            old_filename,
+                            old_value,
+                            old_tag,
+                            now,
+                        )
                     cleanup(filename)
                     return False
 
@@ -1040,6 +1385,10 @@ class Cache:
         :raises Timeout: if database timeout occurs
 
         """
+        if self._integrity is not None:
+            self._require_integrity(key)
+            raise self._integrity_unsupported('incr')
+
         now = time.time()
         db_key, raw = self._disk.put(key)
         select = (
@@ -1144,8 +1493,14 @@ class Cache:
         :param bool retry: retry if database timeout occurs (default False)
         :return: value for item or default if key not found
         :raises Timeout: if database timeout occurs
+        :raises IntegrityError: if the stored value fails verification
 
         """
+        if self._integrity is not None:
+            return self._integrity_get(
+                key, default, read, expire_time, tag, retry
+            )
+
         db_key, raw = self._disk.put(key)
         update_column = EVICTION_POLICY[self.eviction_policy]['get']
         select = (
@@ -1221,6 +1576,140 @@ class Cache:
         else:
             return value
 
+    def _integrity_get(self, key, default, read, expire_time, tag, retry):
+        """Integrity mode implementation of :meth:`get`."""
+        self._require_integrity(key)
+
+        db_key, raw = self._disk.put(key)
+        update_column = EVICTION_POLICY[self.eviction_policy]['get']
+        select = (
+            'SELECT rowid, expire_time, tag, mode, filename, value'
+            ' FROM Cache WHERE key = ? AND raw = ?'
+        )
+
+        if expire_time and tag:
+            default = (default, None, None)
+        elif expire_time or tag:
+            default = (default, None)
+
+        wants_update = bool(self.statistics) or update_column is not None
+
+        if not wants_update:
+            for _ in range(4):
+                rows = self._sql(select, (db_key, raw)).fetchall()
+
+                if not rows:
+                    return default
+
+                row = rows[0]
+
+                try:
+                    value = self._integrity_fetch_row(key, row, read)
+                except MissingValueFile:
+                    # A concurrent set may have replaced the row after it was
+                    # selected. Re-read and try again with the newer version.
+                    continue
+
+                break
+            else:
+                # Every attempt raced with a writer; report the integrity
+                # failure rather than a spurious miss.
+                value = self._integrity_fetch_row(key, row, read)
+
+            if value is ENOVAL:
+                return default
+
+        else:  # Slow path, transaction required for statistics or LRU.
+            cache_hit = (
+                'UPDATE Settings SET value = value + 1 WHERE key = "hits"'
+            )
+            cache_miss = (
+                'UPDATE Settings SET value = value + 1 WHERE key = "misses"'
+            )
+
+            with self._transact(retry) as (sql, _):
+                rows = sql(select, (db_key, raw)).fetchall()
+
+                if not rows:
+                    if self.statistics:
+                        sql(cache_miss)
+                    return default
+
+                row = rows[0]
+
+                try:
+                    value = self._integrity_fetch_row(key, row, read)
+                except MissingValueFile:
+                    # The item was replaced or deleted after it was selected.
+                    # Re-select and verify once more; a plain SELECT inside a
+                    # write transaction sees a stable version.
+                    rows = sql(select, (db_key, raw)).fetchall()
+
+                    if not rows:
+                        if self.statistics:
+                            sql(cache_miss)
+                        return default
+
+                    row = rows[0]
+                    try:
+                        value = self._integrity_fetch_row(key, row, read)
+                    except IntegrityError:
+                        if self.statistics:
+                            sql(cache_miss)
+                        raise
+                except IntegrityError:
+                    if self.statistics:
+                        sql(cache_miss)
+                    raise
+
+                if value is ENOVAL:
+                    if self.statistics:
+                        sql(cache_miss)
+                    return default
+
+                if self.statistics:
+                    sql(cache_hit)
+
+                now = time.time()
+                update = 'UPDATE Cache SET %s WHERE rowid = ?'
+
+                if update_column is not None:
+                    sql(update % update_column.format(now=now), (row[0],))
+
+        db_expire_time = row[1]
+        # The `tag` column holds the authentication tag in integrity mode.
+        # It is not the user tag, so report None instead of leaking it.
+        db_tag = None
+
+        if expire_time and tag:
+            return (value, db_expire_time, db_tag)
+        elif expire_time:
+            return (value, db_expire_time)
+        elif tag:
+            return (value, db_tag)
+        else:
+            return value
+
+    def _integrity_fetch_row(self, key, row, read):
+        """Verify database `row` and return its value or ``ENOVAL``.
+
+        An expired item returns ``ENOVAL`` and is treated as a miss.
+        """
+        rowid, db_expire_time, db_tag, mode, filename, db_value = row
+        value = self._integrity_fetch(
+            key,
+            db_expire_time,
+            mode,
+            filename,
+            db_value,
+            db_tag,
+            read,
+            time.time(),
+        )
+        if value is None:
+            return ENOVAL
+        return value
+
     def __getitem__(self, key):
         """Return corresponding value for `key` from cache.
 
@@ -1245,6 +1734,7 @@ class Cache:
         :return: file open for reading in binary mode
         :raises KeyError: if key is not found
         :raises Timeout: if database timeout occurs
+        :raises IntegrityError: if the stored value fails verification
 
         """
         handle = self.get(key, default=ENOVAL, read=True, retry=retry)
@@ -1255,10 +1745,19 @@ class Cache:
     def __contains__(self, key):
         """Return `True` if `key` matching item is found in cache.
 
+        In integrity mode the key is treated as present only when the stored
+        value verifies successfully.
+
         :param key: key matching item
         :return: True if key matching item
+        :raises IntegrityError: if the stored value fails verification
 
         """
+        if self._integrity is not None:
+            self._require_integrity(key)
+            value = self.get(key, default=ENOVAL, retry=True)
+            return value is not ENOVAL
+
         sql = self._sql
         db_key, raw = self._disk.put(key)
         select = (
@@ -1283,6 +1782,10 @@ class Cache:
         Raises :exc:`Timeout` error when database timeout occurs and `retry` is
         `False` (default).
 
+        In integrity mode the stored value is verified while the item is
+        removed.  A value that fails verification raises
+        :exc:`IntegrityError` and nothing is removed.
+
         :param key: key for item
         :param default: value to return if key is missing (default None)
         :param bool expire_time: if True, return expire_time in tuple
@@ -1291,8 +1794,17 @@ class Cache:
         :param bool retry: retry if database timeout occurs (default False)
         :return: value for item or default if key not found
         :raises Timeout: if database timeout occurs
+        :raises IntegrityError: if the stored value fails verification
 
         """
+        if self._integrity is not None:
+            self._require_integrity(key)
+            if expire_time and tag:
+                default = default, None, None
+            elif expire_time or tag:
+                default = default, None
+            return self._integrity_pop(key, default, expire_time, tag, retry)
+
         db_key, raw = self._disk.put(key)
         select = (
             'SELECT rowid, expire_time, tag, mode, filename, value'
@@ -1333,6 +1845,52 @@ class Cache:
         else:
             return value
 
+    def _integrity_pop(self, key, default, expire_time, tag, retry):
+        """Integrity mode implementation of :meth:`pop`."""
+        db_key, raw = self._disk.put(key)
+        select = (
+            'SELECT rowid, expire_time, tag, mode, filename, value'
+            ' FROM Cache WHERE key = ? AND raw = ?'
+        )
+
+        with self._transact(retry) as (sql, cleanup):
+            rows = sql(select, (db_key, raw)).fetchall()
+
+            if not rows:
+                return default
+
+            ((rowid, db_expire_time, db_tag, mode, filename, db_value),) = rows
+
+            now = time.time()
+            verified = self._integrity_verify(
+                key,
+                db_expire_time,
+                mode,
+                filename,
+                db_value,
+                db_tag,
+                now,
+                collect=True,
+            )
+
+            if verified is None:
+                return default
+
+            data, full_path, value_digest, size, handle = verified
+            value = data
+
+            sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
+            cleanup(filename)
+
+        if expire_time and tag:
+            return value, db_expire_time, None
+        elif expire_time:
+            return value, db_expire_time
+        elif tag:
+            return value, None
+        else:
+            return value
+
     def __delitem__(self, key, retry=True):
         """Delete corresponding item for `key` from cache.
 
@@ -1345,6 +1903,9 @@ class Cache:
         :raises Timeout: if database timeout occurs
 
         """
+        if self._integrity is not None:
+            self._require_integrity(key)
+
         db_key, raw = self._disk.put(key)
 
         with self._transact(retry) as (sql, cleanup):
@@ -1434,8 +1995,12 @@ class Cache:
         :param bool retry: retry if database timeout occurs (default False)
         :return: key for item in cache
         :raises Timeout: if database timeout occurs
+        :raises NotImplementedError: in integrity mode
 
         """
+        if self._integrity is not None:
+            raise self._integrity_unsupported('push')
+
         if prefix is None:
             min_key = 0
             max_key = 999999999999999
@@ -1543,8 +2108,12 @@ class Cache:
         :param bool retry: retry if database timeout occurs (default False)
         :return: key and value item pair or default if queue is empty
         :raises Timeout: if database timeout occurs
+        :raises NotImplementedError: in integrity mode
 
         """
+        if self._integrity is not None:
+            raise self._integrity_unsupported('pull')
+
         # Caution: Nearly identical code exists in Cache.peek
         if prefix is None:
             min_key = 0
@@ -1658,8 +2227,12 @@ class Cache:
         :param bool retry: retry if database timeout occurs (default False)
         :return: key and value item pair or default if queue is empty
         :raises Timeout: if database timeout occurs
+        :raises NotImplementedError: in integrity mode
 
         """
+        if self._integrity is not None:
+            raise self._integrity_unsupported('peek')
+
         # Caution: Nearly identical code exists in Cache.pull
         if prefix is None:
             min_key = 0
@@ -1739,8 +2312,12 @@ class Cache:
         :return: key and value item pair
         :raises KeyError: if cache is empty
         :raises Timeout: if database timeout occurs
+        :raises NotImplementedError: in integrity mode
 
         """
+        if self._integrity is not None:
+            raise self._integrity_unsupported('peekitem')
+
         order = ('ASC', 'DESC')
         select = (
             'SELECT rowid, key, raw, expire_time, tag, mode, filename, value'
@@ -2215,8 +2792,12 @@ class Cache:
 
         :param bool reverse: reverse sort order (default False)
         :return: iterator of Cache keys
+        :raises NotImplementedError: in integrity mode
 
         """
+        if self._integrity is not None:
+            raise self._integrity_unsupported('iterkeys')
+
         sql = self._sql
         limit = 100
         _disk_get = self._disk.get
@@ -2261,6 +2842,9 @@ class Cache:
                 yield _disk_get(key, raw)
 
     def _iter(self, ascending=True):
+        if self._integrity is not None:
+            raise self._integrity_unsupported('iteration')
+
         sql = self._sql
         rows = sql('SELECT MAX(rowid) FROM Cache').fetchall()
         ((max_rowid,),) = rows
@@ -2362,7 +2946,11 @@ class Cache:
         return self.reset('count')
 
     def __getstate__(self):
-        return (self.directory, self.timeout, type(self.disk))
+        if self._integrity is None:
+            return (self.directory, self.timeout, type(self.disk))
+        # The secret is kept in process memory only, so an integrity cache
+        # cannot be pickled.
+        raise TypeError('integrity mode caches cannot be pickled')
 
     def __setstate__(self, state):
         self.__init__(*state)

@@ -10,6 +10,7 @@ import tempfile
 import time
 
 from .core import DEFAULT_SETTINGS, ENOVAL, Cache, Disk, Timeout
+from .integrity import build_config
 from .persistent import Deque, Index
 
 
@@ -17,7 +18,13 @@ class FanoutCache:
     """Cache that shards keys and values."""
 
     def __init__(
-        self, directory=None, shards=8, timeout=0.010, disk=Disk, **settings
+        self,
+        directory=None,
+        shards=8,
+        timeout=0.010,
+        disk=Disk,
+        integrity=None,
+        **settings,
     ):
         """Initialize cache instance.
 
@@ -25,9 +32,19 @@ class FanoutCache:
         :param int shards: number of shards to distribute writes
         :param float timeout: SQLite connection timeout
         :param disk: `Disk` instance for serialization
+        :param integrity: ``(scope, secret)`` pair enabling integrity mode
+            (default None, disabled)
         :param settings: any of `DEFAULT_SETTINGS`
 
         """
+        if integrity is not None:
+            # Validate the configuration once up-front so a malformed value
+            # fails the same way for every shard and before any directory is
+            # created.
+            build_config(integrity)
+            if disk is not Disk:
+                raise ValueError('disk cannot be customized in integrity mode')
+
         if directory is None:
             directory = tempfile.mkdtemp(prefix='diskcache-')
         directory = str(directory)
@@ -40,11 +57,14 @@ class FanoutCache:
         self._count = shards
         self._directory = directory
         self._disk = disk
+        self._integrity = integrity
         self._shards = tuple(
             Cache(
                 directory=op.join(directory, '%03d' % num),
                 timeout=timeout,
                 disk=disk,
+                integrity=integrity,
+                _shard=None if integrity is None else (shards, num),
                 size_limit=size_limit,
                 **settings,
             )
@@ -55,16 +75,29 @@ class FanoutCache:
         self._deques = {}
         self._indexes = {}
 
-    @property
-    def directory(self):
-        """Cache directory."""
-        return self._directory
-
     def __getattr__(self, name):
         safe_names = {'timeout', 'disk'}
         valid_name = name in DEFAULT_SETTINGS or name in safe_names
         assert valid_name, 'cannot access {} in cache shard'.format(name)
         return getattr(self._shards[0], name)
+
+    @property
+    def directory(self):
+        """Cache directory."""
+        return self._directory
+
+    @property
+    def integrity(self):
+        """Integrity configuration ``(scope, secret)`` or ``None``."""
+        return self._integrity
+
+    def _require_key(self, key):
+        """Validate the key type when integrity mode is enabled."""
+        if self._integrity is not None and type(key) is not bytes:
+            raise TypeError(
+                'integrity mode requires bytes keys, got %s'
+                % type(key).__name__
+            )
 
     @cl.contextmanager
     def transact(self, retry=True):
@@ -118,6 +151,7 @@ class FanoutCache:
         :return: True if item was set
 
         """
+        self._require_key(key)
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
@@ -149,8 +183,10 @@ class FanoutCache:
             (default None, no expiry)
         :param bool retry: retry if database timeout occurs (default False)
         :return: True if key was touched
+        :raises IntegrityError: if the stored value fails verification
 
         """
+        self._require_key(key)
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
@@ -180,8 +216,10 @@ class FanoutCache:
         :param str tag: text to associate with key (default None)
         :param bool retry: retry if database timeout occurs (default False)
         :return: True if item was added
+        :raises IntegrityError: if a present value fails verification
 
         """
+        self._require_key(key)
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
@@ -277,8 +315,10 @@ class FanoutCache:
         :param tag: if True, return tag in tuple (default False)
         :param bool retry: retry if database timeout occurs (default False)
         :return: value for item if key is found else default
+        :raises IntegrityError: if the stored value fails verification
 
         """
+        self._require_key(key)
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
@@ -294,8 +334,10 @@ class FanoutCache:
         :param key: key for item
         :return: value for item
         :raises KeyError: if key is not found
+        :raises IntegrityError: if the stored value fails verification
 
         """
+        self._require_key(key)
         index = self._hash(key) % self._count
         shard = self._shards[index]
         return shard[key]
@@ -306,6 +348,7 @@ class FanoutCache:
         :param key: key for item
         :return: file open for reading in binary mode
         :raises KeyError: if key is not found
+        :raises IntegrityError: if the stored value fails verification
 
         """
         handle = self.get(key, default=ENOVAL, read=True, retry=True)
@@ -318,8 +361,10 @@ class FanoutCache:
 
         :param key: key for item
         :return: True if key is found
+        :raises IntegrityError: if the stored value fails verification
 
         """
+        self._require_key(key)
         index = self._hash(key) % self._count
         shard = self._shards[index]
         return key in shard
@@ -343,8 +388,10 @@ class FanoutCache:
         :param tag: if True, return tag in tuple (default False)
         :param bool retry: retry if database timeout occurs (default False)
         :return: value for item if key is found else default
+        :raises IntegrityError: if the stored value fails verification
 
         """
+        self._require_key(key)
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
@@ -365,6 +412,7 @@ class FanoutCache:
         :return: True if item was deleted
 
         """
+        self._require_key(key)
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
@@ -381,6 +429,7 @@ class FanoutCache:
         :raises KeyError: if key is not found
 
         """
+        self._require_key(key)
         index = self._hash(key) % self._count
         shard = self._shards[index]
         del shard[key]
@@ -527,6 +576,8 @@ class FanoutCache:
         self.close()
 
     def __getstate__(self):
+        if self._integrity is not None:
+            raise TypeError('integrity mode caches cannot be pickled')
         return (self._directory, self._count, self.timeout, type(self.disk))
 
     def __setstate__(self, state):
@@ -534,11 +585,19 @@ class FanoutCache:
 
     def __iter__(self):
         """Iterate keys in cache including expired items."""
+        if self._integrity is not None:
+            raise NotImplementedError(
+                'iteration is not supported in integrity mode'
+            )
         iterators = (iter(shard) for shard in self._shards)
         return it.chain.from_iterable(iterators)
 
     def __reversed__(self):
         """Reverse iterate keys in cache including expired items."""
+        if self._integrity is not None:
+            raise NotImplementedError(
+                'iteration is not supported in integrity mode'
+            )
         iterators = (reversed(shard) for shard in reversed(self._shards))
         return it.chain.from_iterable(iterators)
 
@@ -595,8 +654,13 @@ class FanoutCache:
         :param disk: Disk type or subclass for serialization
         :param settings: any of DEFAULT_SETTINGS
         :return: Cache with given name
+        :raises NotImplementedError: in integrity mode
 
         """
+        if self._integrity is not None:
+            raise NotImplementedError(
+                'cache is not supported in integrity mode'
+            )
         _caches = self._caches
 
         try:
@@ -629,8 +693,13 @@ class FanoutCache:
         :param str name: subdirectory name for Deque
         :param maxlen: max length (default None, no max)
         :return: Deque with given name
+        :raises NotImplementedError: in integrity mode
 
         """
+        if self._integrity is not None:
+            raise NotImplementedError(
+                'deque is not supported in integrity mode'
+            )
         _deques = self._deques
 
         try:
@@ -665,8 +734,13 @@ class FanoutCache:
 
         :param str name: subdirectory name for Index
         :return: Index with given name
+        :raises NotImplementedError: in integrity mode
 
         """
+        if self._integrity is not None:
+            raise NotImplementedError(
+                'index is not supported in integrity mode'
+            )
         _indexes = self._indexes
 
         try:

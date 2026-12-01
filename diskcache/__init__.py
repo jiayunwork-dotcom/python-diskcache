@@ -18,6 +18,7 @@ from .core import (
     UnknownFileWarning,
 )
 from .fanout import FanoutCache
+from .integrity import IntegrityError
 from .persistent import Deque, Index
 from .recipes import (
     Averager,
@@ -41,6 +42,7 @@ __all__ = [
     'EmptyDirWarning',
     'FanoutCache',
     'Index',
+    'IntegrityError',
     'JSONDisk',
     'Lock',
     'RLock',

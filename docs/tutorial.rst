@@ -390,6 +390,86 @@ deleted manually.
 
 To permanently delete the cache, recursively remove the cache's directory.
 
+.. _tutorial-integrity:
+
+Integrity Mode
+--------------
+
+A cache can be opened in *integrity mode* by passing an
+``integrity=(scope, secret)`` keyword argument to :class:`diskcache.Cache`
+or :class:`diskcache.FanoutCache`. When enabled, every stored item is
+authenticated with a keyed hash that binds the scope, the key, the value, and
+the absolute expiration time together. Items that are missing authentication,
+fail verification, refer to a missing file, or refer to a file outside the
+cache directory raise :exc:`diskcache.IntegrityError`.
+
+The `scope` is a non-empty :class:`bytes` value and the `secret` is a 32-byte
+:class:`bytes` key. The secret is kept in process memory only and is never
+written to disk, so it must be supplied again whenever the cache is re-opened.
+
+    >>> from diskcache import Cache, IntegrityError
+    >>> secret = b'0' * 32
+    >>> cache = Cache(integrity=(b'user-session', secret))
+
+Integrity mode only stores :class:`bytes` keys and :class:`bytes` values. Attempting
+to store or look up another type raises :class:`TypeError`.
+
+    >>> cache.set(b'key', b'value')
+    True
+    >>> cache.get(b'key')
+    b'value'
+    >>> cache.set('key', b'value')
+    Traceback (most recent call last):
+        ...
+    TypeError: integrity mode requires bytes keys, got str
+
+Reading a value in integrity mode never deserializes data. :meth:`get
+<diskcache.Cache.get>` with ``read=True`` and :meth:`read <diskcache.Cache.read>`
+return a binary reader bound to the version that was verified when it was
+opened:
+
+    >>> handle = cache.get(b'key', read=True)
+    >>> handle.read()
+    b'value'
+    >>> handle.close()
+
+Expiration times work exactly as in the normal mode. ``expire`` is a number
+of seconds relative to now and ``None`` means the item never expires.
+
+    >>> cache.set(b'key', b'value', expire=60)
+    True
+    >>> cache.touch(b'key', expire=None)
+    True
+    >>> cache.get(b'key', expire_time=True)
+    (b'value', None)
+
+    >>> cache.close()
+    >>> import shutil
+    >>> try:
+    ...     shutil.rmtree(cache.directory)
+    ... except OSError:  # Windows wonkiness
+    ...     pass
+
+Because an item is authenticated as a whole, a previously valid record may be
+restored within the same scope, key, and shard.
+
+.. note::
+
+   :class:`diskcache.FanoutCache` in integrity mode additionally binds the
+   total number of shards and each item's shard index into the authentication
+   hash. Shards are therefore not interchangeable across a different shard
+   count.
+
+Some methods are not supported in integrity mode and raise
+:class:`NotImplementedError`. Iterating keys (:meth:`iterkeys
+<diskcache.Cache.iterkeys>` and ``iter(cache)``) does not verify values, so it
+is rejected. The queue methods :meth:`push <diskcache.Cache.push>`, :meth:`pull
+<diskcache.Cache.pull>`, :meth:`peek <diskcache.Cache.peek>`, and
+:meth:`peekitem <diskcache.Cache.peekitem>` are rejected as are :meth:`incr
+<diskcache.Cache.incr>` / :meth:`decr <diskcache.Cache.decr>` and the
+:class:`diskcache.FanoutCache` factories for named caches. An integrity mode
+cache also cannot be pickled because its secret is never serialized.
+
 .. _tutorial-fanoutcache:
 
 FanoutCache

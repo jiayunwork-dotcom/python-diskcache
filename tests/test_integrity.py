@@ -1,16 +1,18 @@
 """Test integrity mode for diskcache.Cache and diskcache.FanoutCache."""
 
+import io
 import os
 import os.path as op
 import shutil
 import sqlite3
+import threading
 import time
 import tracemalloc
 
 import pytest
 
 import diskcache as dc
-from diskcache import IntegrityError
+from diskcache import IntegrityError, Timeout
 
 SCOPE = b'user-session'
 SECRET = b'0123456789abcdef0123456789abcdef'  # 32 bytes
@@ -718,3 +720,415 @@ def test_reader_edge_cases(cache):
         assert reader.read() == value
     reader.close()
     reader.close()  # Closing twice is harmless.
+
+
+# Transactional value-file lifecycle
+#
+# A file-backed value is first written to the staging directory and only
+# moved into place when the surrounding transaction commits.  The tests in
+# this section pin down which files survive a commit, a rollback, a nested
+# transaction and an overlapping repair check.
+
+LARGE = b'value' * 8000  # Above the default 32 KiB inline threshold.
+
+
+def value_files(cache):
+    """Return relative paths of every committed value file."""
+    result = []
+    for root, _dirs, files in os.walk(cache.directory):
+        for name in files:
+            if name.endswith('.val'):
+                result.append(op.relpath(op.join(root, name), cache.directory))
+    return sorted(result)
+
+
+def staging_files(cache):
+    """Return relative paths of files waiting in the staging area."""
+    incoming = op.join(cache.directory, 'incoming')
+    result = []
+    for root, _dirs, files in os.walk(incoming):
+        for name in files:
+            result.append(op.relpath(op.join(root, name), cache.directory))
+    return sorted(result)
+
+
+def test_standalone_set_rolls_back_orphan_on_failure(cache):
+    # A standalone set whose transaction body fails leaves no orphan behind
+    # and the previous committed version stays readable.
+    cache.set(b'key', b'first' * 8000)
+    before = value_files(cache)
+
+    with pytest.raises(RuntimeError):
+        with cache.transact():
+            cache.set(b'key', LARGE)
+            raise RuntimeError('aborted')
+
+    assert cache.get(b'key') == b'first' * 8000
+    assert value_files(cache) == before
+    assert staging_files(cache) == []
+
+
+def test_rollback_restores_previous_value_and_file(cache):
+    cache.set(b'key', b'first' * 8000, expire=60)
+    before_expire = cache.get(b'key', expire_time=True)[1]
+    before = value_files(cache)
+
+    with pytest.raises(RuntimeError):
+        with cache.transact():
+            cache.set(b'key', b'second' * 8000)
+            # The writing thread observes its own uncommitted change.
+            assert cache.get(b'key') == b'second' * 8000
+            raise RuntimeError('aborted')
+
+    # The original committed value and its expiration time are restored.
+    value, expire_time = cache.get(b'key', expire_time=True)
+    assert value == b'first' * 8000
+    assert expire_time == before_expire
+    assert value_files(cache) == before
+    assert staging_files(cache) == []
+
+
+def test_rollback_survives_reopen(cache):
+    directory = cache.directory
+    cache.set(b'key', b'first' * 8000)
+
+    with pytest.raises(RuntimeError):
+        with cache.transact():
+            cache.set(b'key', b'second' * 8000)
+            raise RuntimeError('aborted')
+
+    cache.close()
+    reopened = dc.Cache(directory, integrity=(SCOPE, SECRET))
+    try:
+        assert reopened.get(b'key') == b'first' * 8000
+        assert staging_files(reopened) == []
+    finally:
+        reopened.close()
+
+
+def test_commit_keeps_only_final_version(cache):
+    cache.set(b'key', b'first' * 8000)
+
+    with cache.transact():
+        cache.set(b'key', b'middle' * 8000)
+        cache.set(b'key', b'final' * 8000)
+
+    assert cache.get(b'key') == b'final' * 8000
+    # Two intermediate versions were produced but only the final file stays.
+    assert len(value_files(cache)) == 1
+    assert staging_files(cache) == []
+
+
+def test_delete_commit_and_rollback(cache):
+    cache.set(b'key', b'value' * 8000)
+    keep = value_files(cache)
+
+    with cache.transact():
+        assert cache.delete(b'key')
+        assert cache.get(b'key') is None
+    # The committed delete makes the key miss and removes its file.
+    assert cache.get(b'key') is None
+    assert value_files(cache) == []
+
+    cache.set(b'key', b'again' * 8000)
+    keep = value_files(cache)
+
+    with pytest.raises(RuntimeError):
+        with cache.transact():
+            cache.delete(b'key')
+            raise RuntimeError('aborted')
+
+    # A rolled-back delete keeps the value file and the key stays readable.
+    assert cache.get(b'key') == b'again' * 8000
+    assert value_files(cache) == keep
+
+
+def test_nested_transaction_joins_outer(cache):
+    cache.set(b'key', b'first' * 8000)
+    before = value_files(cache)
+
+    # Inner transact() joins the outer transaction; only the outer block can
+    # commit or roll back.
+    with pytest.raises(RuntimeError):
+        with cache.transact():
+            with cache.transact():
+                cache.set(b'key', b'inner' * 8000)
+                assert cache.get(b'key') == b'inner' * 8000
+            # Leaving the inner block must not commit or move files.
+            assert staging_files(cache)
+            assert cache.get(b'key') == b'inner' * 8000
+            raise RuntimeError('aborted')
+
+    assert cache.get(b'key') == b'first' * 8000
+    assert value_files(cache) == before
+    assert staging_files(cache) == []
+
+    with cache.transact():
+        with cache.transact():
+            cache.set(b'key', b'committed' * 8000)
+    assert cache.get(b'key') == b'committed' * 8000
+    assert len(value_files(cache)) == 1
+
+
+def test_add_false_collects_orphan_file(cache):
+    cache.set(b'key', b'present' * 8000)
+    before = value_files(cache)
+
+    assert cache.add(b'key', b'duplicate' * 8000) is False
+    assert cache.get(b'key') == b'present' * 8000
+    assert value_files(cache) == before
+    assert staging_files(cache) == []
+
+    # The same rule holds when the losing add runs inside a transaction.
+    with cache.transact():
+        assert cache.add(b'key', b'duplicate' * 8000) is False
+    assert value_files(cache) == before
+    assert staging_files(cache) == []
+
+
+def test_failed_read_stream_propagates_and_cleans_up(cache):
+    class FailingReader(io.RawIOBase):
+        def readable(self):
+            return True
+
+        def read(self, size=-1):
+            raise ValueError('stream failure')
+
+    with pytest.raises(ValueError, match='stream failure'):
+        cache.set(b'key', FailingReader(), read=True)
+
+    assert cache.get(b'key') is None
+    assert staging_files(cache) == []
+    assert value_files(cache) == []
+
+
+def test_standalone_set_failure_keeps_previous(cache, monkeypatch):
+    cache.set(b'key', b'first' * 8000)
+    before = value_files(cache)
+
+    # Simulate another client holding the writer lock: BEGIN IMMEDIATE fails
+    # with "database is locked".  Wrapping the connection keeps the test
+    # independent of host-level SQLite lock enforcement while exercising the
+    # real transaction cleanup path.
+    real_con = cache._con
+
+    class LockedConnection:
+        def execute(self, statement, *args, **kwargs):
+            if str(statement).strip().upper().startswith('BEGIN'):
+                raise sqlite3.OperationalError('database is locked')
+            return real_con.execute(statement, *args, **kwargs)
+
+        def close(self):
+            return real_con.close()
+
+    monkeypatch.setattr(cache._local, 'con', LockedConnection())
+
+    with pytest.raises(Timeout):
+        cache.set(b'key', LARGE, retry=False)
+
+    assert cache.get(b'key') == b'first' * 8000
+    assert value_files(cache) == before
+    assert staging_files(cache) == []
+
+
+def test_check_fix_removes_orphan_value_file(cache):
+    cache.set(b'key', LARGE)
+    orphan = op.join(cache.directory, 'ab', 'cd', 'orphan.val')
+    os.makedirs(op.dirname(orphan), exist_ok=True)
+    with open(orphan, 'wb') as writer:
+        writer.write(b'orphan')
+
+    caught = cache.check(fix=True)
+
+    assert not op.exists(orphan)
+    assert any('unknown file' in str(item.message) for item in caught)
+    assert cache.get(b'key') == LARGE
+
+
+def test_check_skips_staging_inside_open_transaction(cache):
+    cache.set(b'existing', LARGE)
+
+    with cache.transact():
+        cache.set(b'pending', LARGE)
+        staged = staging_files(cache)
+        assert staged
+
+        caught = cache.check(fix=True)
+
+        # The in-flight staging file is neither reported nor removed.
+        assert all('incoming' not in str(item.message) for item in caught)
+        for name in staged:
+            assert op.exists(op.join(cache.directory, name))
+
+    assert cache.get(b'pending') == LARGE
+    assert staging_files(cache) == []
+
+
+def test_concurrent_check_blocks_and_preserves_staging(cache):
+    directory = cache.directory
+    cache.set(b'key', LARGE)
+    checker = dc.Cache(directory, timeout=0.1, integrity=(SCOPE, SECRET))
+
+    barrier = threading.Event()
+    proceed = threading.Event()
+
+    def writer():
+        with cache.transact():
+            cache.set(b'big', LARGE)
+            barrier.set()
+            proceed.wait(10)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        assert barrier.wait(10)
+        staged = staging_files(cache)
+        assert staged
+
+        # The repair check either cannot acquire the writer lock (raising
+        # Timeout) or runs while the file is still staged.  In both cases the
+        # in-flight bytes must survive and must never be reported as orphans.
+        try:
+            warns = checker.check(fix=True, retry=False)
+        except Timeout:
+            warns = []
+
+        assert all('incoming' not in str(item.message) for item in warns)
+        for name in staged:
+            assert op.exists(op.join(directory, name))
+    finally:
+        proceed.set()
+        thread.join()
+        checker.close()
+
+    assert cache.get(b'big') == LARGE
+    assert staging_files(cache) == []
+
+
+def test_concurrent_reader_sees_committed_version(cache):
+    directory = cache.directory
+    cache.set(b'key', b'old' * 8000, expire=60)
+    reader = dc.Cache(directory, timeout=5, integrity=(SCOPE, SECRET))
+
+    barrier = threading.Event()
+    proceed = threading.Event()
+    seen = {}
+
+    def writer():
+        with cache.transact():
+            cache.set(b'key', b'new' * 8000)
+            barrier.set()
+            proceed.wait(10)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        assert barrier.wait(10)
+        # Until the writer commits, another instance reads the old value.
+        value, expire_time = reader.get(b'key', expire_time=True)
+        seen['value'] = value
+        assert value == b'old' * 8000
+        assert expire_time is not None
+    finally:
+        proceed.set()
+        thread.join()
+        reader.close()
+
+    assert seen['value'] == b'old' * 8000
+    # After the commit the new version becomes visible.
+    assert cache.get(b'key') == b'new' * 8000
+
+
+def test_fanout_check_timeout_touches_no_shard(fanout, monkeypatch):
+    directory = fanout.directory
+    for count in range(20):
+        fanout.set(('key-%d' % count).encode(), LARGE)
+
+    # Record every value file that exists before the check.  The check must
+    # not remove any of them when a shard lock cannot be acquired.
+    before = []
+    for root, _dirs, files in os.walk(directory):
+        before.extend(
+            op.join(root, name) for name in files if name.endswith('.val')
+        )
+
+    other = dc.FanoutCache(
+        directory, shards=4, timeout=0.05, integrity=(SCOPE, SECRET)
+    )
+
+    # Plant an orphan in a shard whose lock is acquired before the failing
+    # one.  If any shard ran its fix before every lock was held, this file
+    # would be removed.
+    early_shard = other._shards[0]
+    canary = op.join(early_shard.directory, 'zz', 'zz', 'canary.val')
+    os.makedirs(op.dirname(canary), exist_ok=True)
+    with open(canary, 'wb') as writer:
+        writer.write(b'canary')
+
+    # Make one shard's writer lock fail deterministically, independent of
+    # host-level SQLite lock enforcement.
+    failing = other._shards[1]
+    real_con = failing._con
+
+    class LockedConnection:
+        def execute(self, statement, *args, **kwargs):
+            if str(statement).strip().upper().startswith('BEGIN'):
+                raise sqlite3.OperationalError('database is locked')
+            return real_con.execute(statement, *args, **kwargs)
+
+        def close(self):
+            return real_con.close()
+
+    monkeypatch.setattr(failing._local, 'con', LockedConnection())
+
+    try:
+        with pytest.raises(Timeout):
+            other.check(fix=True, retry=False)
+    finally:
+        other.close()
+
+    # No shard performed any cleanup before all locks were acquired.
+    for full_path in before:
+        assert op.exists(full_path)
+    assert op.exists(canary)
+
+
+def test_fanout_check_fix_cleans_orphan(fanout):
+    fanout.set(b'key', LARGE)
+    shard = fanout._shards[fanout._hash(b'key') % fanout._count]
+    orphan = op.join(shard.directory, 'ab', 'cd', 'orphan.val')
+    os.makedirs(op.dirname(orphan), exist_ok=True)
+    with open(orphan, 'wb') as writer:
+        writer.write(b'orphan')
+
+    caught = fanout.check(fix=True, retry=True)
+
+    assert not op.exists(orphan)
+    assert any('unknown file' in str(item.message) for item in caught)
+    assert fanout.get(b'key') == LARGE
+
+
+def test_fanout_transaction_rollback_restores_files(fanout):
+    fanout.set(b'key', b'first' * 8000)
+    directory = fanout.directory
+
+    def committed_val_files():
+        result = []
+        for root, _dirs, files in os.walk(directory):
+            result.extend(
+                op.relpath(op.join(root, name), directory)
+                for name in files
+                if name.endswith('.val')
+            )
+        return sorted(result)
+
+    before = committed_val_files()
+
+    with pytest.raises(RuntimeError):
+        with fanout.transact():
+            fanout.set(b'key', b'second' * 8000)
+            assert fanout.get(b'key') == b'second' * 8000
+            raise RuntimeError('aborted')
+
+    assert fanout.get(b'key') == b'first' * 8000
+    assert committed_val_files() == before

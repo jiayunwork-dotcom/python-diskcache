@@ -49,6 +49,10 @@ class Constant(tuple):
 
 
 DBNAME = 'cache.db'
+# Directory holding value files that have been written but are not yet
+# committed in a transaction.  Files here are invisible to ``check`` so a
+# concurrent repair cannot remove a value while it is still being written.
+STAGINGDIR = 'incoming'
 ENOVAL = Constant('ENOVAL')
 UNKNOWN = Constant('UNKNOWN')
 
@@ -477,6 +481,8 @@ class Cache:
         self._timeout = 0  # Manually handle retries during initialization.
         self._local = threading.local()
         self._txn_id = None
+        # Per-thread bookkeeping shared by nested write transactions.
+        self._local.txn_state = None
 
         if not op.isdir(directory):
             try:
@@ -742,45 +748,201 @@ class Cache:
             yield
 
     @cl.contextmanager
-    def _transact(self, retry=False, filename=None):
+    def _transact(self, retry=False, new_file=None):
         sql = self._sql
-        filenames = []
-        _disk_remove = self._disk.remove
+        remove = self._disk.remove
         tid = threading.get_ident()
         txn_id = self._txn_id
+        state = getattr(self._local, 'txn_state', None)
 
-        if tid == txn_id:
-            begin = False
-        else:
+        if tid == txn_id and state is not None:
+            # Join the surrounding transaction on this thread.  Only the
+            # outermost transaction may commit or roll back; nested levels
+            # merely share its bookkeeping so a rollback restores the
+            # original state and a commit collects every orphan produced
+            # inside the block.
+            if new_file is not None:
+                state['pending'].append(self._normalize_pending(new_file))
+
+            yield sql, self._make_cleanup(state)
+            return
+
+        state = {
+            # ``(staging path, final name)`` pairs of files created by this
+            # transaction.  Either element may be None.  On rollback every
+            # file is removed; on commit only files without a committed
+            # reference survive the cleanup below.
+            'pending': [],
+            # Final names of pending files that must be removed even on
+            # commit, for example a value written for an ``add`` that
+            # returned False.
+            'discard': set(),
+            # Files that lost their database reference.  Removed on commit,
+            # kept on rollback so the previous version remains readable.
+            'remove': [],
+        }
+        self._local.txn_state = state
+
+        if new_file is not None:
+            state['pending'].append(self._normalize_pending(new_file))
+
+        try:
             while True:
                 try:
                     sql('BEGIN IMMEDIATE')
-                    begin = True
-                    self._txn_id = tid
                     break
                 except sqlite3.OperationalError:
                     if retry:
                         continue
-                    if filename is not None:
-                        _disk_remove(filename)
                     raise Timeout from None
 
-        try:
-            yield sql, filenames.append
-        except BaseException:
-            if begin:
+            self._txn_id = tid
+
+            try:
+                yield sql, self._make_cleanup(state)
+            except BaseException:
                 assert self._txn_id == tid
                 self._txn_id = None
                 sql('ROLLBACK')
-            raise
-        else:
-            if begin:
+                raise
+            else:
+                # Move every staged value into place before the commit makes
+                # its database row visible.  A failure rolls the whole
+                # transaction back and the staging files are removed below.
+                for staging_path, filename in state['pending']:
+                    if staging_path is not None:
+                        self._install_staging(staging_path, filename)
+
                 assert self._txn_id == tid
                 self._txn_id = None
                 sql('COMMIT')
-            for name in filenames:
+
+            for staging_path, filename in state['pending']:
+                if filename in state['discard'] or not self._is_referenced(
+                    filename
+                ):
+                    if filename is not None:
+                        remove(filename)
+
+            # The transaction committed, so files that lost their database
+            # reference are safe to delete.  On rollback this step is
+            # skipped and the previous versions stay in place.
+            for name in state['remove']:
                 if name is not None:
-                    _disk_remove(name)
+                    remove(name)
+        except BaseException:
+            # A timeout, a failure to move the staged value, or a rollback.
+            # Nothing has been committed, so every file written for the
+            # transaction is an orphan.  A staged value may already have been
+            # installed, so remove whichever copy exists.
+            for staging_path, filename in state['pending']:
+                if staging_path is not None:
+                    with cl.suppress(OSError):
+                        os.remove(staging_path)
+                if filename is not None:
+                    remove(filename)
+            raise
+        finally:
+            if self._local.txn_state is state:
+                self._local.txn_state = None
+
+    @staticmethod
+    def _normalize_pending(new_file):
+        """Normalize a new-file argument to a ``(staging, final)`` pair."""
+        if isinstance(new_file, tuple):
+            return new_file
+        # Files written directly to their final location before the
+        # transaction begins (non-integrity mode) have no staging copy.
+        return None, new_file
+
+    def _make_cleanup(self, state):
+        """Return the cleanup callback for a transaction's `state`."""
+
+        def cleanup(filename):
+            if filename is None:
+                return
+
+            pending_names = {
+                final for _, final in state['pending'] if final is not None
+            }
+
+            if filename in pending_names:
+                # A file created inside the transaction is either kept with
+                # its committed reference or removed when unreferenced.
+                state['discard'].add(filename)
+            else:
+                state['remove'].append(filename)
+
+        return cleanup
+
+    def _is_referenced(self, name):
+        """Return True when relative path `name` is referenced by a row."""
+        sql = self._sql
+        rows = sql(
+            'SELECT 1 FROM Cache WHERE filename = ? LIMIT 1', (name,)
+        ).fetchall()
+        return bool(rows)
+
+    def _pending_staging(self, filename):
+        """Return the staging path of a pending file, or ``None``.
+
+        While a transaction is open, rows it has written may reference files
+        that have not been moved out of the staging area yet.  This helper
+        resolves such references so the writing thread can read its own
+        changes before the transaction commits.
+
+        """
+        state = getattr(self._local, 'txn_state', None)
+
+        if state is None:
+            return None
+
+        for staging_path, final in state['pending']:
+            if final == filename:
+                return staging_path
+
+        return None
+
+    def _pending_staging_paths(self):
+        """Return the real paths of files staged by the open transaction."""
+        state = getattr(self._local, 'txn_state', None)
+
+        if state is None:
+            return set()
+
+        return {
+            op.realpath(staging_path)
+            for staging_path, _ in state['pending']
+            if staging_path is not None
+        }
+
+    @property
+    def _staging_dir(self):
+        """Directory for value files awaiting transaction commit."""
+        return op.join(self._directory, STAGINGDIR)
+
+    def _staging_filename(self):
+        """Return a unique ``(name, full path)`` pair in the staging area."""
+        hex_name = codecs.encode(os.urandom(16), 'hex').decode('utf-8')
+        name = hex_name + '.tmp'
+        full_path = op.join(self._staging_dir, name)
+        return name, full_path
+
+    def _install_staging(self, staging_path, filename):
+        """Move a staged value file to its final location atomically."""
+        full_dir, _ = op.split(op.join(self._directory, filename))
+
+        with cl.suppress(OSError):
+            os.makedirs(full_dir)
+
+        try:
+            os.replace(staging_path, op.join(self._directory, filename))
+        except OSError:
+            # The value never became part of the transaction; drop the staged
+            # copy so the failure cannot leave an orphan behind.
+            with cl.suppress(OSError):
+                os.remove(staging_path)
+            raise
 
     def set(self, key, value, expire=None, read=False, tag=None, retry=False):
         """Set `key` and `value` item in cache.
@@ -810,6 +972,7 @@ class Cache:
                 value, read, key=key
             )
             columns = (expire_time, tag, size, mode, filename, db_value)
+            new_file = filename
         else:
             self._require_integrity(key, None if read else value)
             now = time.time()
@@ -821,10 +984,12 @@ class Cache:
                 filename,
                 db_value,
                 auth_tag,
+                staging,
             ) = self._integrity_store(key, value, read, now, expire_time)
             # The `tag` argument is accepted for API compatibility but is
             # replaced by the authentication tag in integrity mode.
             columns = (expire_time, auth_tag, size, mode, filename, db_value)
+            new_file = (staging, filename) if filename is not None else None
 
         # The order of SELECT, UPDATE, and INSERT is important below.
         #
@@ -847,7 +1012,7 @@ class Cache:
         # INSERT OR REPLACE aka UPSERT is not used because the old filename may
         # need cleanup.
 
-        with self._transact(retry, filename) as (sql, cleanup):
+        with self._transact(retry, new_file=new_file) as (sql, cleanup):
             rows = sql(
                 'SELECT rowid, filename FROM Cache'
                 ' WHERE key = ? AND raw = ?',
@@ -968,13 +1133,18 @@ class Cache:
         """Serialize `value` for integrity mode.
 
         Values smaller than ``disk_min_file_size`` are stored inline in
-        SQLite.  Larger values and file-like values are written to a separate
-        file.  The returned columns include the authentication tag which
-        binds the scope, key, absolute expiration time, mode, size, and the
-        SHA-256 digest of the value.
+        SQLite.  Larger values and file-like values are written to a staging
+        file that is not reachable from the database until the enclosing
+        transaction moves it into place.  The returned columns include the
+        authentication tag which binds the scope, key, absolute expiration
+        time, mode, size, and the SHA-256 digest of the value.
+
+        The return value additionally carries the staging path so the
+        transaction machinery can install or clean up the file.
 
         """
         min_file_size = self.disk_min_file_size
+        staging = None
 
         if not read and len(value) < min_file_size:
             db_value = sqlite3.Binary(value)
@@ -982,22 +1152,37 @@ class Cache:
             filename = None
             value_digest = digest_bytes(value)
         else:
-            if read:
-                filename, full_path = self._disk.filename(key, value)
-                size = self._disk._write(  # pylint: disable=protected-access
-                    full_path,
-                    iter(ft.partial(value.read, CHUNK_SIZE), b''),
-                    'xb',
-                )
-                with open(full_path, 'rb') as reader:
-                    value_digest, _ = digest_file(reader)
-            else:
-                filename, full_path = self._disk.filename(key, value)
-                self._disk._write(  # pylint: disable=protected-access
-                    full_path, io.BytesIO(value), 'xb'
-                )
-                size = len(value)
-                value_digest = digest_bytes(value)
+            # The final filename is stored in the database and used after the
+            # commit; the bytes themselves land in the staging area first.
+            filename, _ = self._disk.filename(key, value)
+            _, full_path = self._staging_filename()
+
+            with cl.suppress(OSError):
+                os.makedirs(self._staging_dir)
+
+            try:
+                if read:
+                    size = self._disk._write(  # noqa: protected-access
+                        full_path,
+                        iter(ft.partial(value.read, CHUNK_SIZE), b''),
+                        'xb',
+                    )
+                    with open(full_path, 'rb') as reader:
+                        value_digest, _ = digest_file(reader)
+                else:
+                    self._disk._write(  # noqa: protected-access
+                        full_path, io.BytesIO(value), 'xb'
+                    )
+                    size = len(value)
+                    value_digest = digest_bytes(value)
+            except BaseException:
+                # A failing input stream must surface its original exception;
+                # make sure the partial staging file cannot linger.
+                with cl.suppress(OSError):
+                    os.remove(full_path)
+                raise
+
+            staging = full_path
             db_value = None
 
         tag = compute_tag(
@@ -1008,7 +1193,7 @@ class Cache:
             size,
             value_digest,
         )
-        return size, MODE_INTEGRITY, filename, db_value, tag
+        return size, MODE_INTEGRITY, filename, db_value, tag, staging
 
     def _integrity_verify(
         self,
@@ -1060,6 +1245,11 @@ class Cache:
             full_path = None
         else:
             full_path = safe_value_path(self._directory, filename)
+            staging_path = self._pending_staging(filename)
+            if staging_path is not None:
+                # The row belongs to the open transaction; its bytes live in
+                # the staging area until the transaction commits.
+                full_path = staging_path
             try:
                 if keep_open:
                     handle = open(full_path, 'rb')
@@ -1294,6 +1484,7 @@ class Cache:
                 value, read, key=key
             )
             columns = (expire_time, tag, size, mode, filename, db_value)
+            new_file = filename
         else:
             self._require_integrity(key, None if read else value)
             now = time.time()
@@ -1305,10 +1496,12 @@ class Cache:
                 filename,
                 db_value,
                 auth_tag,
+                staging,
             ) = self._integrity_store(key, value, read, now, expire_time)
             columns = (expire_time, auth_tag, size, mode, filename, db_value)
+            new_file = (staging, filename) if filename is not None else None
 
-        with self._transact(retry, filename) as (sql, cleanup):
+        with self._transact(retry, new_file=new_file) as (sql, cleanup):
             if self._integrity is None:
                 rows = sql(
                     'SELECT rowid, filename, expire_time FROM Cache'
@@ -2020,7 +2213,7 @@ class Cache:
             ' ORDER BY key %s LIMIT 1'
         ) % order[side]
 
-        with self._transact(retry, filename) as (sql, cleanup):
+        with self._transact(retry, new_file=filename) as (sql, cleanup):
             rows = sql(select, (min_key, max_key, raw)).fetchall()
 
             if rows:
@@ -2486,115 +2679,181 @@ class Cache:
         """
         # pylint: disable=access-member-before-definition,W0201
         with warnings.catch_warnings(record=True) as warns:
-            sql = self._sql
+            self._check_body(fix, retry)
+        return warns
 
-            # Check integrity of database.
+    def _check_body(self, fix, retry):
+        """Run the database and file-system checks, issuing any warnings."""
+        sql = self._sql
 
-            rows = sql('PRAGMA integrity_check').fetchall()
+        # Check integrity of database.
 
-            if len(rows) != 1 or rows[0][0] != 'ok':
-                for (message,) in rows:
-                    warnings.warn(message)
+        rows = sql('PRAGMA integrity_check').fetchall()
+
+        if len(rows) != 1 or rows[0][0] != 'ok':
+            for (message,) in rows:
+                warnings.warn(message)
+
+        if fix and self._txn_id != threading.get_ident():
+            # VACUUM cannot run inside a transaction.  When ``check`` is
+            # nested in an open transaction the lock is already held and
+            # VACUUM is skipped; the transaction itself reclaims space on
+            # commit.  Otherwise handle writer-lock contention with the same
+            # retry/Timeout contract as the rest of the check.
+            while True:
+                try:
+                    sql('VACUUM')
+                    break
+                except sqlite3.OperationalError as exc:
+                    if str(exc) != 'database is locked' or not retry:
+                        if str(exc) == 'database is locked':
+                            raise Timeout from None
+                        raise
+                    time.sleep(0.001)
+
+        with self._check_lock(retry):
+            self._check_locked(fix)
+
+    @cl.contextmanager
+    def _check_lock(self, retry=False):
+        """Acquire the writer lock used by :meth:`check`.
+
+        The context manager is split out so :class:`FanoutCache` can hold the
+        writer locks of every shard before any of them performs cleanup.
+
+        """
+        with self._transact(retry):
+            yield
+
+    def _check_locked(self, fix):
+        """Run the consistency checks while the writer lock is held."""
+        sql = self._sql
+
+        # Staging files are awaiting a transaction commit.  They are not
+        # referenced by the Cache table yet, so the file-system walk below
+        # must neither report them as unknown files nor remove them.  Files
+        # staged by the current thread's open transaction are included as
+        # well because ``check`` joins that transaction when nested.
+        staging_dir = op.realpath(self._staging_dir)
+        pending_staging = self._pending_staging_paths()
+
+        # Check Cache.filename against file system.
+
+        filenames = set()
+        select = (
+            'SELECT rowid, size, filename FROM Cache'
+            ' WHERE filename IS NOT NULL'
+        )
+
+        rows = sql(select).fetchall()
+
+        for rowid, size, filename in rows:
+            full_path = op.join(self._directory, filename)
+            filenames.add(full_path)
+
+            # A row written by the open transaction on this thread still
+            # points at its staging file; that copy is the one to inspect.
+            staging_path = self._pending_staging(filename)
+            check_path = (
+                staging_path if staging_path is not None else full_path
+            )
+
+            if op.exists(check_path):
+                real_size = op.getsize(check_path)
+
+                if size != real_size:
+                    message = 'wrong file size: %s, %d != %d'
+                    args = full_path, real_size, size
+                    warnings.warn(message % args)
+
+                    if fix:
+                        sql(
+                            'UPDATE Cache SET size = ? WHERE rowid = ?',
+                            (real_size, rowid),
+                        )
+
+                continue
+
+            warnings.warn('file not found: %s' % full_path)
 
             if fix:
-                sql('VACUUM')
+                sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
 
-            with self._transact(retry) as (sql, _):
+        # Check file system against Cache.filename.
 
-                # Check Cache.filename against file system.
+        def prune_staging(directory, names):
+            if op.realpath(directory) == staging_dir:
+                del names[:]
 
-                filenames = set()
-                select = (
-                    'SELECT rowid, size, filename FROM Cache'
-                    ' WHERE filename IS NOT NULL'
+        for dirpath, dirs, files in os.walk(self._directory, topdown=True):
+            prune_staging(dirpath, dirs)
+            prune_staging(dirpath, files)
+
+            if op.realpath(dirpath) == staging_dir:
+                continue
+
+            paths = [op.join(dirpath, filename) for filename in files]
+            error = set(paths) - filenames
+
+            for full_path in error:
+                if DBNAME in full_path:
+                    continue
+                if op.realpath(full_path) in pending_staging:
+                    # Staged by the open transaction on this thread.
+                    continue
+
+                message = 'unknown file: %s' % full_path
+                warnings.warn(message, UnknownFileWarning)
+
+                if fix:
+                    os.remove(full_path)
+
+        # Check for empty directories.
+
+        for dirpath, dirs, files in os.walk(self._directory, topdown=True):
+            prune_staging(dirpath, dirs)
+            prune_staging(dirpath, files)
+
+            if op.realpath(dirpath) == staging_dir:
+                continue
+
+            if not (dirs or files):
+                message = 'empty directory: %s' % dirpath
+                warnings.warn(message, EmptyDirWarning)
+
+                if fix:
+                    os.rmdir(dirpath)
+
+        # Check Settings.count against count of Cache rows.
+
+        self.reset('count')
+        ((count,),) = sql('SELECT COUNT(key) FROM Cache').fetchall()
+
+        if self.count != count:
+            message = 'Settings.count != COUNT(Cache.key); %d != %d'
+            warnings.warn(message % (self.count, count))
+
+            if fix:
+                sql(
+                    'UPDATE Settings SET value = ? WHERE key = ?',
+                    (count, 'count'),
                 )
 
-                rows = sql(select).fetchall()
+        # Check Settings.size against sum of Cache.size column.
 
-                for rowid, size, filename in rows:
-                    full_path = op.join(self._directory, filename)
-                    filenames.add(full_path)
+        self.reset('size')
+        select_size = 'SELECT COALESCE(SUM(size), 0) FROM Cache'
+        ((size,),) = sql(select_size).fetchall()
 
-                    if op.exists(full_path):
-                        real_size = op.getsize(full_path)
+        if self.size != size:
+            message = 'Settings.size != SUM(Cache.size); %d != %d'
+            warnings.warn(message % (self.size, size))
 
-                        if size != real_size:
-                            message = 'wrong file size: %s, %d != %d'
-                            args = full_path, real_size, size
-                            warnings.warn(message % args)
-
-                            if fix:
-                                sql(
-                                    'UPDATE Cache SET size = ?'
-                                    ' WHERE rowid = ?',
-                                    (real_size, rowid),
-                                )
-
-                        continue
-
-                    warnings.warn('file not found: %s' % full_path)
-
-                    if fix:
-                        sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
-
-                # Check file system against Cache.filename.
-
-                for dirpath, _, files in os.walk(self._directory):
-                    paths = [op.join(dirpath, filename) for filename in files]
-                    error = set(paths) - filenames
-
-                    for full_path in error:
-                        if DBNAME in full_path:
-                            continue
-
-                        message = 'unknown file: %s' % full_path
-                        warnings.warn(message, UnknownFileWarning)
-
-                        if fix:
-                            os.remove(full_path)
-
-                # Check for empty directories.
-
-                for dirpath, dirs, files in os.walk(self._directory):
-                    if not (dirs or files):
-                        message = 'empty directory: %s' % dirpath
-                        warnings.warn(message, EmptyDirWarning)
-
-                        if fix:
-                            os.rmdir(dirpath)
-
-                # Check Settings.count against count of Cache rows.
-
-                self.reset('count')
-                ((count,),) = sql('SELECT COUNT(key) FROM Cache').fetchall()
-
-                if self.count != count:
-                    message = 'Settings.count != COUNT(Cache.key); %d != %d'
-                    warnings.warn(message % (self.count, count))
-
-                    if fix:
-                        sql(
-                            'UPDATE Settings SET value = ? WHERE key = ?',
-                            (count, 'count'),
-                        )
-
-                # Check Settings.size against sum of Cache.size column.
-
-                self.reset('size')
-                select_size = 'SELECT COALESCE(SUM(size), 0) FROM Cache'
-                ((size,),) = sql(select_size).fetchall()
-
-                if self.size != size:
-                    message = 'Settings.size != SUM(Cache.size); %d != %d'
-                    warnings.warn(message % (self.size, size))
-
-                    if fix:
-                        sql(
-                            'UPDATE Settings SET value = ? WHERE key =?',
-                            (size, 'size'),
-                        )
-
-            return warns
+            if fix:
+                sql(
+                    'UPDATE Settings SET value = ? WHERE key =?',
+                    (size, 'size'),
+                )
 
     def create_tag_index(self):
         """Create tag index on cache database.

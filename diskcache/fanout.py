@@ -1,13 +1,12 @@
 """Fanout cache automatically shards keys and values."""
 
 import contextlib as cl
-import functools
 import itertools as it
-import operator
 import os.path as op
 import sqlite3
 import tempfile
 import time
+import warnings
 
 from .core import DEFAULT_SETTINGS, ENOVAL, Cache, Disk, Timeout
 from .integrity import build_config
@@ -445,6 +444,11 @@ class FanoutCache:
         held for a long time. For example, local benchmarking shows that a
         cache with 1,000 file references takes ~60ms to check.
 
+        Every shard writer lock is acquired before any shard performs a
+        check, so a timeout on one shard leaves all shards untouched: no
+        cleanup happens on any shard until the locks of every shard have been
+        acquired.
+
         If database timeout occurs then fails silently unless `retry` is set to
         `True` (default `False`).
 
@@ -454,8 +458,20 @@ class FanoutCache:
         :raises Timeout: if database timeout occurs
 
         """
-        warnings = (shard.check(fix, retry) for shard in self._shards)
-        return functools.reduce(operator.iadd, warnings, [])
+        with warnings.catch_warnings(record=True) as all_warns:
+            # Acquire every shard lock first.  Entering a context that is
+            # already held by this thread joins the existing transaction, so
+            # nesting remains supported.  An ExitStack rolls back any locks
+            # already taken when a later shard raises Timeout; no shard runs
+            # its cleanup before all of the locks are held.
+            with cl.ExitStack() as stack:
+                for shard in self._shards:
+                    stack.enter_context(shard._check_lock(retry))  # noqa
+
+                for shard in self._shards:
+                    shard._check_body(fix, retry)
+
+            return all_warns
 
     def expire(self, retry=False):
         """Remove expired items from cache.
